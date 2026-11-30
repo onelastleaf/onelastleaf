@@ -76,8 +76,7 @@ dependencies = [
 [[package]]
 name = "io-uring"
 version = "0.7.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "878c26bc5e45fe089ce2ca25689260c152a87ce1d7de2ca86101efeea6973932"
+source = "git+https://github.com/SOV710/io-uring.git?rev=90c970c6f08e3ec60d88e057eecfebe65f733ece#90c970c6f08e3ec60d88e057eecfebe65f733ece"
 dependencies = [
  "bitflags",
  "cfg-if",
