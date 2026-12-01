@@ -29,6 +29,7 @@ use std::{
 
 use super::{FileSystem, InitConfig, LockType, SUPPORTED_PROTOCOL_MINOR};
 
+pub(super) const REQUEST_HEADER_LEN: usize = 40;
 const REPLY_HEADER_LEN: usize = 16;
 // fuse_out_header.len includes both the header and the payload.
 const MAX_REPLY_PAYLOAD_LEN: usize = u32::MAX as usize - REPLY_HEADER_LEN;
@@ -860,7 +861,9 @@ impl<FS: FileSystem> Session<FS> {
         &self,
         request: &'a [u8],
     ) -> Result<request::Request<'a>, ParseError> {
-        let Some((request_header, request_remaining)) = request.split_at_checked(40) else {
+        let Some((request_header, request_remaining)) =
+            request.split_at_checked(REQUEST_HEADER_LEN)
+        else {
             return Err(ParseError::InsufficientLength);
         };
         let Some(header) = Self::parse_fuse_request_head(request_header) else {
