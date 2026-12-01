@@ -1,8 +1,9 @@
 use super::InitConfig;
 use super::session::{ParseError, REQUEST_HEADER_LEN};
+use crate::storage::hashmap::HashMap;
 use ::io_uring::{IoUring, squeue};
 use nix::{errno::Errno, libc};
-use std::{cell::UnsafeCell, collections::HashMap, fs::File, io, ptr, slice};
+use std::{cell::UnsafeCell, fs::File, io, ptr, slice};
 
 const FUSE_IO_URING_CMD_REGISTER: u32 = 1;
 const FUSE_IO_URING_CMD_COMMIT_AND_FETCH: u32 = 2;
@@ -95,7 +96,7 @@ impl UringQueue {
 pub(super) struct FuseUring {
     pub(super) ring: IoUring<squeue::Entry128>,
     queue: UringQueue,
-    pub(super) pending: HashMap<u64, usize>,
+    pub(super) pending: HashMap<u64, usize, URING_QUEUE_DEPTH, 2, 1>,
 }
 
 impl FuseUring {
