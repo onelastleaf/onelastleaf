@@ -158,6 +158,27 @@ impl<K: PartialEq, V, const B: usize> Bucket<K, V, B> {
 
         None
     }
+
+    fn remove(&mut self, key: &K, fingerprint: u8) -> Option<V> {
+        let mut matching_slots = Simd::<u8, B>::from_array(self.fingerprints)
+            .simd_eq(Simd::splat(fingerprint))
+            .to_bitmask();
+
+        while matching_slots != 0 {
+            let slot_index = matching_slots.trailing_zeros() as usize;
+            matching_slots &= matching_slots - 1;
+
+            if self.slots[slot_index]
+                .as_ref()
+                .is_some_and(|slot| key == &slot.key)
+            {
+                self.fingerprints[slot_index] = EMPTY_FINGERPRINT;
+                return self.slots[slot_index].take().map(|slot| slot.value);
+            }
+        }
+
+        None
+    }
 }
 
 impl<K: PartialEq, V, const B: usize> Subtable<K, V, B> {
@@ -229,6 +250,23 @@ impl<K: ToBytes + PartialEq + Copy, V, const B: usize, const S: usize, const H: 
 
             if let Some(result) = result_of_this_hash {
                 return Some(result);
+            }
+        }
+
+        None
+    }
+
+    /// Removes the key, returning its value if present.
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let candidate_hashes = Self::candidates(key, &self.seeds);
+
+        for candidate_hash in candidate_hashes {
+            let (subtable_index, bucket_index) = self.hash2bucket(candidate_hash);
+            let candidate_fingerprint = Self::fingerprint(candidate_hash);
+            let candidate_bucket = &mut self.subtables[subtable_index].buckets[bucket_index];
+
+            if let Some(removed_value) = candidate_bucket.remove(key, candidate_fingerprint) {
+                return Some(removed_value);
             }
         }
 
@@ -1712,5 +1750,217 @@ mod tests {
             ))
         );
         assert_map_matches(&map, &expected_entries);
+    }
+
+    #[test]
+    fn test_bucket_remove() {
+        let mut bucket = Bucket::<u64, String, 8>::new();
+        assert_eq!(bucket.remove(&10, 7), None);
+        for (slot_index, stored_key) in [(0, 10), (3, 20), (7, 30)] {
+            bucket.slots[slot_index] = Some(Slot::new(stored_key, format!("value {stored_key}")));
+            bucket.fingerprints[slot_index] = 7;
+        }
+
+        assert_eq!(bucket.remove(&40, 7), None);
+        assert_eq!(bucket.remove(&20, 8), None);
+        assert_eq!(bucket.remove(&20, 7), Some(String::from("value 20")));
+        assert!(bucket.slots[3].is_none());
+        assert_eq!(bucket.fingerprints[3], EMPTY_FINGERPRINT);
+        assert_eq!(bucket.remove(&20, 7), None);
+        assert_eq!(bucket.lookup(&30, 7).map(String::as_str), Some("value 30"));
+        assert_eq!(bucket.remove(&30, 7), Some(String::from("value 30")));
+        assert!(bucket.slots[7].is_none());
+        assert_eq!(bucket.fingerprints[7], EMPTY_FINGERPRINT);
+        assert_eq!(bucket.lookup(&10, 7).map(String::as_str), Some("value 10"));
+    }
+
+    #[test]
+    fn test_bucket_remove_last_simd_lane() {
+        let mut bucket = Bucket::<u64, (), 64>::new();
+        bucket.slots[63] = Some(Slot::new(42, ()));
+        bucket.fingerprints[63] = 0xff;
+
+        assert_eq!(bucket.remove(&42, 0xff), Some(()));
+        assert!(bucket.slots[63].is_none());
+        assert_eq!(bucket.fingerprints[63], EMPTY_FINGERPRINT);
+    }
+
+    #[test]
+    fn test_remove() {
+        let mut map = new_test_map::<8, 2, 3>(2, [11, 29, 47]);
+        assert_eq!(map.remove(&0), None);
+        let mut expected_entries = BTreeMap::from([
+            (0, String::from("zero")),
+            (42, String::from("answer")),
+            (u64::MAX, String::from("maximum")),
+        ]);
+        for (&stored_key, stored_value) in &expected_entries {
+            assert_eq!(map.insert(stored_key, stored_value.clone()), Ok(()));
+        }
+
+        assert_eq!(map.remove(&1), None);
+        for removed_key in [42, 0, u64::MAX] {
+            assert_eq!(
+                map.remove(&removed_key),
+                expected_entries.remove(&removed_key)
+            );
+            assert_eq!(map.lookup(&removed_key), None);
+            assert_eq!(map.remove(&removed_key), None);
+            assert_map_matches(&map, &expected_entries);
+        }
+    }
+
+    #[test]
+    fn test_remove_searches_all_candidates() {
+        type CandidateMap = HashMap<u64, String, 8, 2, 3>;
+        let mut map = new_test_map::<8, 2, 3>(2, [11, 29, 47]);
+        let stored_key = find_key_with_candidate_buckets(&map, [(0, 0), (0, 0), (1, 1)], 0);
+        let candidate_hashes = CandidateMap::candidates(&stored_key, &map.seeds);
+        assert_ne!(
+            CandidateMap::fingerprint(candidate_hashes[0]),
+            CandidateMap::fingerprint(candidate_hashes[1])
+        );
+
+        for candidate_index in 0..3 {
+            place_entry_in_candidate(
+                &mut map,
+                stored_key,
+                String::from("stored value"),
+                candidate_index,
+                7,
+            );
+            assert_eq!(map.remove(&stored_key), Some(String::from("stored value")));
+            assert_map_matches(&map, &BTreeMap::new());
+        }
+    }
+
+    #[test]
+    fn test_remove_reuses_hole_and_preserves_duplicate_detection() {
+        let mut map = new_test_map::<8, 2, 1>(1, [11]);
+        let first_key = find_key_with_candidate_buckets(&map, [(0, 0)], 0);
+        let removed_key = find_key_with_candidate_buckets(&map, [(0, 0)], first_key + 1);
+        let last_key = find_key_with_candidate_buckets(&map, [(0, 0)], removed_key + 1);
+        let mut expected_entries = BTreeMap::from([
+            (first_key, String::from("first")),
+            (removed_key, String::from("middle")),
+            (last_key, String::from("last")),
+        ]);
+        for (&stored_key, stored_value) in &expected_entries {
+            assert_eq!(map.insert(stored_key, stored_value.clone()), Ok(()));
+        }
+
+        assert_eq!(
+            map.remove(&removed_key),
+            expected_entries.remove(&removed_key)
+        );
+        assert_map_matches(&map, &expected_entries);
+        assert_eq!(
+            map.insert(last_key, String::from("rejected")),
+            Err(InsertError::DuplicateKey(
+                last_key,
+                String::from("rejected")
+            ))
+        );
+        assert_eq!(map.insert(removed_key, String::from("replacement")), Ok(()));
+        expected_entries.insert(removed_key, String::from("replacement"));
+        let reused_slot = map.subtables[0].buckets[0].slots[1].as_ref().unwrap();
+        assert_eq!(reused_slot.key, removed_key);
+        assert_map_matches(&map, &expected_entries);
+    }
+
+    #[test]
+    fn test_remove_before_and_after_resize() {
+        let mut map = new_test_map::<8, 4, 3>(2, [11, 29, 47]);
+        let mut expected_entries = BTreeMap::new();
+        for inserted_key in 0_u64..32 {
+            let inserted_value = format!("value {inserted_key}");
+            assert_eq!(map.insert(inserted_key, inserted_value.clone()), Ok(()));
+            expected_entries.insert(inserted_key, inserted_value);
+        }
+
+        for removed_key in (0_u64..32).step_by(2) {
+            assert_eq!(
+                map.remove(&removed_key),
+                expected_entries.remove(&removed_key)
+            );
+        }
+        for subtable_index in 0..4 {
+            assert!(map.resize(subtable_index));
+            assert_map_matches(&map, &expected_entries);
+        }
+        for removed_key in 0_u64..32 {
+            assert_eq!(
+                map.remove(&removed_key),
+                expected_entries.remove(&removed_key)
+            );
+            assert_eq!(map.lookup(&removed_key), None);
+        }
+        assert_map_matches(&map, &expected_entries);
+    }
+
+    #[test]
+    fn test_remove_after_bfs_relocation() {
+        let mut map = new_test_map::<8, 2, 2>(4, [11, 29]);
+        let mut next_candidate_key = 0;
+        let root_keys: [u64; 8] = std::array::from_fn(|_| {
+            let root_key =
+                find_key_with_candidate_buckets(&map, [(0, 0), (1, 3)], next_candidate_key);
+            next_candidate_key = root_key + 1;
+            root_key
+        });
+        let mut expected_entries = BTreeMap::new();
+        for root_key in root_keys {
+            let root_value = format!("root value {root_key}");
+            assert_eq!(map.insert(root_key, root_value.clone()), Ok(()));
+            expected_entries.insert(root_key, root_value);
+        }
+        let inserted_key =
+            find_key_with_candidate_buckets(&map, [(0, 0), (0, 0)], next_candidate_key);
+        assert_eq!(map.insert(inserted_key, String::from("inserted")), Ok(()));
+        expected_entries.insert(inserted_key, String::from("inserted"));
+
+        let displaced_key = root_keys[0];
+        let displaced_slot = map.subtables[1].buckets[3].slots[0].as_ref().unwrap();
+        assert_eq!(displaced_slot.key, displaced_key);
+        assert_eq!(
+            map.remove(&displaced_key),
+            expected_entries.remove(&displaced_key)
+        );
+        assert_eq!(map.lookup(&displaced_key), None);
+        assert_map_matches(&map, &expected_entries);
+    }
+
+    #[test]
+    fn test_remove_transfers_value_ownership() {
+        use std::cell::Cell;
+
+        struct TrackedValue<'a> {
+            drop_count: &'a Cell<usize>,
+        }
+
+        impl Drop for TrackedValue<'_> {
+            fn drop(&mut self) {
+                self.drop_count.set(self.drop_count.get() + 1);
+            }
+        }
+
+        let drop_count = Cell::new(0);
+        let mut map = HashMap::<u64, TrackedValue<'_>, 8, 2, 3>::new(1);
+        assert!(
+            map.insert(
+                42,
+                TrackedValue {
+                    drop_count: &drop_count,
+                },
+            )
+            .is_ok()
+        );
+
+        let removed_value = map.remove(&42).unwrap();
+        assert_eq!(drop_count.get(), 0);
+        drop(map);
+        assert_eq!(drop_count.get(), 0);
+        drop(removed_value);
+        assert_eq!(drop_count.get(), 1);
     }
 }
