@@ -1,5 +1,5 @@
 use super::InitConfig;
-use super::session::{ParseError, REQUEST_HEADER_LEN};
+use super::{request::REQUEST_HEADER_LEN, session::ParseError};
 use crate::storage::hashmap::HashMap;
 use ::io_uring::{IoUring, squeue};
 use nix::{errno::Errno, libc};

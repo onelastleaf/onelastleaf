@@ -1,5 +1,6 @@
 mod header;
 mod payload;
+mod serialize;
 
 use nix::sys::eventfd::EventFd;
 use std::sync::{Arc, mpsc};
@@ -16,8 +17,13 @@ use super::session::PendingReply;
 
 pub use header::Header;
 pub use payload::*;
+pub(super) use serialize::{serialize_init, serialize_reply};
 
 use nix::errno::Errno;
+
+pub(super) const REPLY_HEADER_LEN: usize = 16;
+// fuse_out_header.len includes both the header and the payload.
+pub(super) const MAX_REPLY_PAYLOAD_LEN: usize = u32::MAX as usize - REPLY_HEADER_LEN;
 
 pub(super) enum Payload {
     Empty,
