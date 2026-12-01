@@ -104,6 +104,10 @@ impl FuseUring {
         todo!()
     }
 
+    pub(super) fn run(self) -> io::Result<()> {
+        todo!()
+    }
+
     pub(super) fn submit(&mut self) -> io::Result<()> {
         todo!()
     }
