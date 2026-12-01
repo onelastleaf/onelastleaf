@@ -1,15 +1,92 @@
-use super::InitConfig;
+use super::{FileSystem, InitConfig};
 use super::{request::REQUEST_HEADER_LEN, session::ParseError};
 use crate::storage::hashmap::HashMap;
 use ::io_uring::{IoUring, squeue};
-use nix::{errno::Errno, libc};
-use std::{cell::UnsafeCell, fs::File, io, ptr, slice};
+use nix::{errno::Errno, libc, poll::PollFlags, sys::eventfd::EventFd};
+use std::{cell::UnsafeCell, fmt, fs::File, io, ptr, slice, sync::Arc};
 
 const FUSE_IO_URING_CMD_REGISTER: u32 = 1;
 const FUSE_IO_URING_CMD_COMMIT_AND_FETCH: u32 = 2;
 const URING_QUEUE_DEPTH: usize = 8;
 const URING_OPCODE_HEADER_LEN: usize = 128;
 const URING_REQUEST_PREFIX_LEN: usize = REQUEST_HEADER_LEN + URING_OPCODE_HEADER_LEN;
+
+#[derive(Debug)]
+pub enum UringError {
+    ReadPossibleCpus(io::Error),
+    InvalidPossibleCpus,
+    TooManyQueues,
+    SetAffinity { qid: u16, error: Errno },
+    SetupQueue { qid: u16, error: io::Error },
+    RunQueue { qid: u16, error: io::Error },
+    StopWorker { qid: u16, error: Errno },
+    WorkerExited { qid: u16 },
+}
+
+impl fmt::Display for UringError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReadPossibleCpus(error) => {
+                write!(formatter, "cannot read possible CPUs: {error}")
+            }
+            Self::InvalidPossibleCpus => formatter.write_str("invalid possible CPU list"),
+            Self::TooManyQueues => formatter.write_str("FUSE io_uring queue IDs exceed u16"),
+            Self::SetAffinity { qid, error } => {
+                write!(
+                    formatter,
+                    "cannot set affinity for FUSE io_uring queue {qid}: {error}"
+                )
+            }
+            Self::SetupQueue { qid, error } => {
+                write!(
+                    formatter,
+                    "cannot set up FUSE io_uring queue {qid}: {error}"
+                )
+            }
+            Self::RunQueue { qid, error } => {
+                write!(formatter, "FUSE io_uring queue {qid} failed: {error}")
+            }
+            Self::StopWorker { qid, error } => {
+                write!(
+                    formatter,
+                    "cannot wake FUSE io_uring worker {qid} to stop: {error}"
+                )
+            }
+            Self::WorkerExited { qid } => {
+                write!(formatter, "FUSE io_uring worker {qid} exited unexpectedly")
+            }
+        }
+    }
+}
+
+impl std::error::Error for UringError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ReadPossibleCpus(error)
+            | Self::SetupQueue { error, .. }
+            | Self::RunQueue { error, .. } => Some(error),
+            Self::SetAffinity { error, .. } | Self::StopWorker { error, .. } => Some(error),
+            Self::InvalidPossibleCpus | Self::TooManyQueues | Self::WorkerExited { .. } => None,
+        }
+    }
+}
+
+impl From<UringError> for io::Error {
+    fn from(error: UringError) -> Self {
+        let kind = match &error {
+            UringError::ReadPossibleCpus(error)
+            | UringError::SetupQueue { error, .. }
+            | UringError::RunQueue { error, .. } => error.kind(),
+            UringError::SetAffinity { error, .. } | UringError::StopWorker { error, .. } => {
+                io::Error::from(*error).kind()
+            }
+            UringError::InvalidPossibleCpus => io::ErrorKind::InvalidData,
+            UringError::TooManyQueues => io::ErrorKind::Unsupported,
+            UringError::WorkerExited { .. } => io::ErrorKind::UnexpectedEof,
+        };
+        Self::new(kind, error)
+    }
+}
 
 #[repr(C)]
 struct UringRequestHeader {
@@ -95,16 +172,43 @@ impl UringQueue {
 
 pub(super) struct FuseUring {
     pub(super) ring: IoUring<squeue::Entry128>,
+    qid: u16,
     queue: UringQueue,
     pub(super) pending: HashMap<u64, usize, URING_QUEUE_DEPTH, 2, 1>,
 }
 
 impl FuseUring {
-    pub(super) fn new(fuse_file: &File, config: InitConfig) -> io::Result<Self> {
+    pub(super) fn new(fuse_file: &File, config: InitConfig, qid: u16) -> io::Result<Self> {
         todo!()
     }
 
-    pub(super) fn run(self) -> io::Result<()> {
+    // Submit the initial registrations without waiting for requests.
+    pub(super) fn register(&mut self, fuse_file: &File) -> io::Result<()> {
+        todo!()
+    }
+
+    // Return successfully after the worker's stop fd becomes readable.
+    pub(super) fn run(
+        &mut self,
+        fuse_file: &File,
+        filesystem: &impl FileSystem,
+        config: InitConfig,
+        dirent_name_max: usize,
+        stop_fd: &EventFd,
+    ) -> io::Result<()> {
+        todo!()
+    }
+
+    // The Session also calls this on a reply wakeup, when there may be no ring events.
+    pub(super) fn handle_events(
+        &mut self,
+        fuse_file: &File,
+        filesystem: &impl FileSystem,
+        config: InitConfig,
+        dirent_name_max: usize,
+        wake_fd: &Arc<EventFd>,
+        ring_events: PollFlags,
+    ) -> io::Result<()> {
         todo!()
     }
 

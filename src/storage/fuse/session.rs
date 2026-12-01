@@ -1,22 +1,24 @@
+pub use super::io_uring::UringError;
 pub use super::mount::MountOptions;
 
 use super::{
     FileSystem, Flags, InitConfig,
     dispatch::dispatch_request,
+    io_uring::FuseUring,
     mount::Mount,
     reply::{self, MAX_REPLY_PAYLOAD_LEN, REPLY_HEADER_LEN},
     request,
 };
 use nix::{
     errno::Errno,
-    libc::PATH_MAX,
+    libc::{self, PATH_MAX},
     poll::{PollFd, PollFlags, PollTimeout, poll},
     sys::eventfd::{EfdFlags, EventFd},
     sys::utsname::uname,
     unistd::read,
 };
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{self, IoSlice, Read, Write},
     os::fd::AsFd,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
@@ -48,8 +50,9 @@ const READ_BUFFER_HEADER_ROOM: usize = 4096;
 pub(super) type PendingReply = (u64, Result<reply::Payload, Errno>);
 
 enum RequestLoopExit {
-    Unmounted,
+    UnmountRequested,
     Disconnected,
+    UringWorkerExited(u16),
 }
 
 pub struct Session<FS: FileSystem> {
@@ -160,6 +163,7 @@ pub enum SessionError {
     RequestLoopSetupFailed,
     PollFailed,
     WakeFdFailed,
+    UringFailed,
     UnmountFailed,
     Panicked,
     UnknownError,
@@ -192,6 +196,7 @@ impl std::fmt::Display for SessionError {
             Self::RequestLoopSetupFailed => "Failed to prepare the FUSE request loop.",
             Self::PollFailed => "Failed to wait for FUSE session events.",
             Self::WakeFdFailed => "The FUSE session wakeup file descriptor failed.",
+            Self::UringFailed => "A FUSE io_uring queue or worker failed.",
             Self::UnmountFailed => "Failed to unmount the FUSE filesystem.",
             Self::Panicked => "The FUSE session thread panicked.",
             Self::UnknownError => {
@@ -335,6 +340,12 @@ impl<FS: FileSystem> Session<FS> {
     }
 
     fn run(mut self, state: &Mutex<HandleState>) -> io::Result<()> {
+        struct UringWorker {
+            qid: u16,
+            thread: JoinHandle<io::Result<()>>,
+            stop_fd: Arc<EventFd>,
+        }
+
         let filesystem_name = match catch_unwind(AssertUnwindSafe(|| self.filesystem.get_name())) {
             Ok(name) => name,
             Err(payload) => {
@@ -421,10 +432,11 @@ impl<FS: FileSystem> Session<FS> {
 
         let init_unique = request.header.unique;
         let mounted = Arc::new(mounted);
+        let mut uring_workers = Vec::new();
 
         // After successful initialization, complete negotiation and process requests.
         // Ensure cleanup runs even if either step fails.
-        let run_result = catch_unwind(AssertUnwindSafe(|| {
+        let mut run_result = catch_unwind(AssertUnwindSafe(|| {
             let writeback_cache =
                 (init_config.flags & init_payload.flags).contains(Flags::WRITEBACK_CACHE);
             if !(1..=2).contains(&init_config.max_stack_depth) || writeback_cache {
@@ -453,15 +465,163 @@ impl<FS: FileSystem> Session<FS> {
 
             self.protocol_version = Some(selected_config.protocol_version);
             self.capabilities = Some(selected_config.flags);
-            self.run_request_loop(&fuse_file, &mounted, state, selected_config, buffer)
+            if !selected_config.flags.contains(Flags::OVER_IO_URING) {
+                return self.run_request_loop(
+                    &fuse_file,
+                    &mounted,
+                    state,
+                    selected_config,
+                    buffer,
+                    None,
+                );
+            }
+
+            let last_qid = Self::last_uring_qid().map_err(Self::uring_failure)?;
+            let (worker_exit_sender, worker_exit_receiver) = mpsc::channel::<RequestLoopExit>();
+            let session_wake_fd = Arc::clone(&state.lock().wake_fd);
+            let dirent_name_max = self.dirent_name_max;
+
+            for qid in 1..=last_qid {
+                if let Ok(exit) = worker_exit_receiver.try_recv() {
+                    return Ok(exit);
+                }
+                let setup_failed =
+                    |error| Self::uring_failure(UringError::SetupQueue { qid, error });
+                let worker_fuse_file = fuse_file.try_clone().map_err(setup_failed)?;
+                let stop_fd = Arc::new(
+                    EventFd::from_flags(EfdFlags::EFD_CLOEXEC | EfdFlags::EFD_NONBLOCK)
+                        .map_err(|errno| setup_failed(errno.into()))?,
+                );
+                let worker_stop_fd = Arc::clone(&stop_fd);
+                let wake_fd = Arc::clone(&session_wake_fd);
+                let worker_exit_sender = worker_exit_sender.clone();
+                let filesystem = Arc::clone(&self.filesystem);
+                let thread = thread::Builder::new()
+                    .name(format!("fuse-uring-{qid}"))
+                    .spawn(move || {
+                        let mut uring = None;
+                        let result = catch_unwind(AssertUnwindSafe(|| {
+                            Self::set_uring_affinity(qid)?;
+                            let setup_error = |error| UringError::SetupQueue { qid, error };
+                            let uring = uring.insert(
+                                FuseUring::new(&worker_fuse_file, selected_config, qid)
+                                    .map_err(setup_error)?,
+                            );
+                            uring.register(&worker_fuse_file).map_err(setup_error)?;
+                            uring
+                                .run(
+                                    &worker_fuse_file,
+                                    filesystem.as_ref(),
+                                    selected_config,
+                                    dirent_name_max,
+                                    &worker_stop_fd,
+                                )
+                                .map_err(|error| UringError::RunQueue { qid, error })
+                        }));
+
+                        let (exit, result) = match result {
+                            Ok(Err(
+                                UringError::SetupQueue { error, .. }
+                                | UringError::RunQueue { error, .. },
+                            )) if Self::uring_disconnected(&error) => {
+                                (RequestLoopExit::Disconnected, Ok(Ok(())))
+                            }
+                            result => (RequestLoopExit::UringWorkerExited(qid), result),
+                        };
+                        if worker_exit_sender.send(exit).is_ok() {
+                            let _ = Self::wake_via_eventfd(&wake_fd);
+                        }
+                        match result {
+                            Ok(result) => result.map_err(io::Error::from),
+                            Err(panic) => resume_unwind(panic),
+                        }
+                    })
+                    .map_err(setup_failed)?;
+                uring_workers.push(UringWorker {
+                    qid,
+                    thread,
+                    stop_fd,
+                });
+            }
+
+            if let Ok(exit) = worker_exit_receiver.try_recv() {
+                return Ok(exit);
+            }
+            // Workers inherit the Session thread's affinity at spawn time. Bind qid 0 last.
+            Self::set_uring_affinity(0).map_err(Self::uring_failure)?;
+            let setup_failed =
+                |error| Self::uring_failure(UringError::SetupQueue { qid: 0, error });
+            let mut uring = FuseUring::new(&fuse_file, selected_config, 0).map_err(setup_failed)?;
+            match uring.register(&fuse_file) {
+                Ok(()) => {}
+                Err(error) if Self::uring_disconnected(&error) => {
+                    return Ok(RequestLoopExit::Disconnected);
+                }
+                Err(error) => return Err(setup_failed(error)),
+            }
+            self.run_request_loop(
+                &fuse_file,
+                &mounted,
+                state,
+                selected_config,
+                buffer,
+                Some((&mut uring, &worker_exit_receiver)),
+            )
         }));
+
+        let reported_qid = match &run_result {
+            Ok(Ok(RequestLoopExit::UringWorkerExited(qid))) => Some(*qid),
+            _ => None,
+        };
+        let mut stop_error = None;
+        for worker in &uring_workers {
+            if let Err(error) = Self::wake_via_eventfd(&worker.stop_fd) {
+                stop_error.get_or_insert(UringError::StopWorker {
+                    qid: worker.qid,
+                    error,
+                });
+            }
+        }
+
+        let mut worker_error = None;
+        for UringWorker { qid, thread, .. } in uring_workers {
+            match thread.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) if worker_error.is_none() || reported_qid == Some(qid) => {
+                    worker_error = Some(error);
+                }
+                Ok(Err(_)) => {}
+                Err(panic) if run_result.is_ok() => run_result = Err(panic),
+                Err(panic) => {
+                    // Keep the first panic and avoid dropping a second panic payload.
+                    std::mem::forget(panic);
+                }
+            }
+        }
+
+        let run_result = run_result.map(|result| {
+            result.and_then(|exit| {
+                let error = worker_error.or_else(|| stop_error.map(io::Error::from));
+                match (exit, error) {
+                    (_, Some(error)) => Err((SessionError::UringFailed, error)),
+                    (RequestLoopExit::UringWorkerExited(qid), None) => {
+                        Err(Self::uring_failure(UringError::WorkerExited { qid }))
+                    }
+                    (exit, None) => Ok(exit),
+                }
+            })
+        });
         let (result, run_panic) = match run_result {
             Ok(Ok(exit)) => {
-                let result = match exit {
-                    RequestLoopExit::Unmounted => Ok(()),
-                    RequestLoopExit::Disconnected => mounted.unmount(),
+                let result = match (exit, mounted.unmount()) {
+                    (RequestLoopExit::UnmountRequested, Err((reason, error))) => {
+                        Err((reason, mounted.rollback(fuse_file, error)))
+                    }
+                    (_, result) => {
+                        drop(fuse_file);
+                        result
+                    }
                 };
-                drop(fuse_file);
                 (result, None)
             }
             Ok(Err((reason, error))) => (Err((reason, mounted.rollback(fuse_file, error))), None),
@@ -506,6 +666,68 @@ impl<FS: FileSystem> Session<FS> {
         }
     }
 
+    fn last_uring_qid() -> Result<u16, UringError> {
+        let possible = fs::read_to_string("/sys/devices/system/cpu/possible")
+            .map_err(UringError::ReadPossibleCpus)?;
+        let mut count = 0;
+        let mut previous_end = None;
+        for range in possible.trim().split(',') {
+            let (start, end) = range.split_once('-').unwrap_or((range, range));
+            let start = start
+                .parse::<u32>()
+                .map_err(|_| UringError::InvalidPossibleCpus)?;
+            let end = end
+                .parse::<u32>()
+                .map_err(|_| UringError::InvalidPossibleCpus)?;
+            if end < start || previous_end.is_some_and(|previous| start <= previous) {
+                return Err(UringError::InvalidPossibleCpus);
+            }
+            count += u64::from(end - start) + 1;
+            previous_end = Some(end);
+        }
+        // The kernel uses num_possible_cpus() queues, indexed consecutively from zero.
+        u16::try_from(count - 1).map_err(|_| UringError::TooManyQueues)
+    }
+
+    fn set_uring_affinity(qid: u16) -> Result<(), UringError> {
+        let cpu = usize::from(qid);
+        let word_bits = libc::c_ulong::BITS as usize;
+        let mut mask = vec![0 as libc::c_ulong; cpu / word_bits + 1];
+        mask[cpu / word_bits] = 1 << (cpu % word_bits);
+        // SAFETY: The mask is aligned, initialized, and covers the supplied byte length.
+        let result = unsafe {
+            libc::sched_setaffinity(
+                0,
+                std::mem::size_of_val(mask.as_slice()),
+                mask.as_ptr().cast(),
+            )
+        };
+        match Errno::result(result) {
+            // An offline, absent, or cpuset-excluded CPU leaves the inherited mask in effect.
+            Ok(_) | Err(Errno::EINVAL) => Ok(()),
+            Err(error) => Err(UringError::SetAffinity { qid, error }),
+        }
+    }
+
+    fn wake_via_eventfd(fd: &EventFd) -> Result<(), Errno> {
+        loop {
+            match fd.write(1) {
+                Ok(_) | Err(Errno::EAGAIN) => return Ok(()),
+                Err(Errno::EINTR) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn uring_failure(error: UringError) -> (SessionError, io::Error) {
+        (SessionError::UringFailed, error.into())
+    }
+
+    fn uring_disconnected(error: &io::Error) -> bool {
+        error.raw_os_error() == Some(Errno::ENOTCONN as i32)
+            || error.raw_os_error() == Some(Errno::ECONNABORTED as i32)
+    }
+
     fn run_request_loop(
         &self,
         fuse_file: &File,
@@ -513,13 +735,13 @@ impl<FS: FileSystem> Session<FS> {
         state: &Mutex<HandleState>,
         config: InitConfig,
         mut buffer: Vec<u8>,
+        mut uring: Option<(&mut FuseUring, &mpsc::Receiver<RequestLoopExit>)>,
     ) -> Result<RequestLoopExit, (SessionError, io::Error)> {
-        // TODO: io_uring support, includes OVER_IO_URING, HAS_IO_URING_BUFPOOL, and
-        // FOPEN_IO_URING_ZERO_COPY
-        enum SessionEvent {
+        enum SessionEvent<'a> {
             UnmountRequested,
             RepliesReady,
             FuseReady(PollFlags),
+            UringReady(&'a mut FuseUring, PollFlags),
         }
 
         // Reuse the INIT buffer and make room for the target buffer size.
@@ -548,15 +770,22 @@ impl<FS: FileSystem> Session<FS> {
             state.status = Status::Running;
             Arc::clone(&state.wake_fd)
         };
-        let mut fds = [
-            PollFd::new(fuse_file.as_fd(), PollFlags::POLLIN),
-            PollFd::new(wake_fd.as_fd(), PollFlags::POLLIN),
-        ];
-
         loop {
+            let mut fds = [
+                PollFd::new(fuse_file.as_fd(), PollFlags::POLLIN),
+                PollFd::new(wake_fd.as_fd(), PollFlags::POLLIN),
+                PollFd::new(fuse_file.as_fd(), PollFlags::empty()),
+            ];
+            let fds = if let Some((uring, _)) = &uring {
+                fds[2] = PollFd::new(uring.ring.as_fd(), PollFlags::POLLIN);
+                &mut fds[..]
+            } else {
+                &mut fds[..2]
+            };
+
             // Sleep until a FUSE request or a wakeup arrives. Resume waiting if a signal interrupts
             // poll.
-            match poll(&mut fds, PollTimeout::NONE) {
+            match poll(fds, PollTimeout::NONE) {
                 Ok(_) => {}
                 Err(Errno::EINTR) => continue,
                 Err(errno) => return Err((SessionError::PollFailed, errno.into())),
@@ -574,6 +803,11 @@ impl<FS: FileSystem> Session<FS> {
                     Err(errno) => return Err((SessionError::WakeFdFailed, errno.into())),
                 }
             }
+            if let Some((_, worker_exit_receiver)) = &uring
+                && let Ok(exit) = worker_exit_receiver.try_recv()
+            {
+                return Ok(exit);
+            }
             let wake_event = if state.lock().unmount_requested {
                 Some(SessionEvent::UnmountRequested)
             } else {
@@ -583,12 +817,20 @@ impl<FS: FileSystem> Session<FS> {
             let fuse_events = fds[0].revents().unwrap_or(PollFlags::empty());
             let fuse_event =
                 (!fuse_events.is_empty()).then_some(SessionEvent::FuseReady(fuse_events));
+            let uring_events = fds
+                .get(2)
+                .and_then(PollFd::revents)
+                .unwrap_or(PollFlags::empty());
+            let uring_event = uring
+                .as_mut()
+                .filter(|_| wake_ready || !uring_events.is_empty())
+                .map(|(uring, _)| SessionEvent::UringReady(uring, uring_events));
 
-            // Both descriptors can be ready in the same poll. Handle the wake fd first.
-            for event in [wake_event, fuse_event].into_iter().flatten() {
+            // Multiple descriptors can be ready in the same poll. Handle the wake fd first.
+            for event in [wake_event, fuse_event, uring_event].into_iter().flatten() {
                 match event {
                     SessionEvent::UnmountRequested => {
-                        return mounted.unmount().map(|()| RequestLoopExit::Unmounted);
+                        return Ok(RequestLoopExit::UnmountRequested);
                     }
                     SessionEvent::RepliesReady => {
                         while let Ok((unique, result)) = reply_receiver.try_recv() {
@@ -663,6 +905,27 @@ impl<FS: FileSystem> Session<FS> {
                                 io::Error::new(io::ErrorKind::InvalidData, error),
                             )
                         })?;
+                    }
+                    SessionEvent::UringReady(uring, events) => {
+                        match uring.handle_events(
+                            fuse_file,
+                            self.filesystem.as_ref(),
+                            config,
+                            self.dirent_name_max,
+                            &wake_fd,
+                            events,
+                        ) {
+                            Ok(()) => {}
+                            Err(error) if Self::uring_disconnected(&error) => {
+                                return Ok(RequestLoopExit::Disconnected);
+                            }
+                            Err(error) => {
+                                return Err(Self::uring_failure(UringError::RunQueue {
+                                    qid: 0,
+                                    error,
+                                }));
+                            }
+                        }
                     }
                 }
             }
