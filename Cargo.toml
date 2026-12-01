@@ -19,7 +19,7 @@ path = "src/main.rs"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 nix = { version = "0.32", features = ["mount", "user", "event", "fs"] }
 bitflags = { version = "2.13" }
-io-uring = { git = "https://github.com/SOV710/io-uring.git", rev = "90c970c6f08e3ec60d88e057eecfebe65f733ece" }
+io-uring = { version = "0.7", features = ["io_safety"] }
 
 [dev-dependencies]
 comfy-table = "8.0"
