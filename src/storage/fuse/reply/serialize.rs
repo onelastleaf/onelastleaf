@@ -70,10 +70,14 @@ pub(in super::super) fn serialize_init(
         .min(config.protocol_version)
         .min(SUPPORTED_PROTOCOL_MINOR);
     config.protocol_version = minor;
-    config.flags &= kernel.flags & Flags::at_minor(minor);
-    if !config.flags.contains(Flags::INIT_EXT) {
+    let supported_flags = kernel.flags & Flags::at_minor(minor);
+    config.flags &= supported_flags;
+    if !supported_flags.contains(Flags::INIT_EXT) {
         config.flags &= Flags::from_bits_truncate(u64::from(u32::MAX));
     }
+    config
+        .flags
+        .set(Flags::INIT_EXT, config.flags.bits() >> 32 != 0);
 
     config.max_write = if minor < 5 {
         MIN_MAX_WRITE

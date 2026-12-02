@@ -753,8 +753,10 @@ pub struct InitConfig {
     // Version of protocol, only minor, the major is 7
     pub protocol_version: u32,
 
-    // The INIT flags, contains `flag` and `flag2` in C.
-    // Implemented by Rust crate `bitflags`. It can store a capabilities set by a u64.
+    /// Capabilities requested during INIT.
+    ///
+    /// The session sets [`Flags::INIT_EXT`] automatically when it negotiates a capability in the
+    /// upper 32 bits.
     pub flags: Flags,
 
     // Config the readahead window per file, For example, if set to 128 KB, up to 128 KB may be
