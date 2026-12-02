@@ -1,4 +1,16 @@
 use super::session::ParseError;
+use nix::poll::PollTimeout;
+use std::time::Duration;
+
+pub(super) fn calculate_retry_delay(retries: u8) -> Duration {
+    // Double from 1 ms up to 32 ms.
+    Duration::from_millis(1 << retries.min(5))
+}
+
+pub(super) fn duration_to_poll_timeout(duration: Duration) -> PollTimeout {
+    let milliseconds = duration.as_nanos().div_ceil(1_000_000);
+    PollTimeout::try_from(milliseconds).unwrap_or(PollTimeout::MAX)
+}
 
 pub(super) struct Cursor<'a> {
     pub(super) bytes: &'a [u8],

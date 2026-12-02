@@ -507,10 +507,9 @@ impl<FS: FileSystem> Session<FS> {
                                 FuseUring::new(&worker_fuse_file, selected_config, qid)
                                     .map_err(setup_error)?,
                             );
-                            uring.register(&worker_fuse_file).map_err(setup_error)?;
+                            uring.register().map_err(setup_error)?;
                             uring
                                 .run(
-                                    &worker_fuse_file,
                                     filesystem.as_ref(),
                                     selected_config,
                                     dirent_name_max,
@@ -552,7 +551,7 @@ impl<FS: FileSystem> Session<FS> {
             let setup_failed =
                 |error| Self::uring_failure(UringError::SetupQueue { qid: 0, error });
             let mut uring = FuseUring::new(&fuse_file, selected_config, 0).map_err(setup_failed)?;
-            match uring.register(&fuse_file) {
+            match uring.register() {
                 Ok(()) => {}
                 Err(error) if Self::uring_disconnected(&error) => {
                     return Ok(RequestLoopExit::Disconnected);
@@ -776,16 +775,15 @@ impl<FS: FileSystem> Session<FS> {
                 PollFd::new(wake_fd.as_fd(), PollFlags::POLLIN),
                 PollFd::new(fuse_file.as_fd(), PollFlags::empty()),
             ];
-            let fds = if let Some((uring, _)) = &uring {
-                fds[2] = PollFd::new(uring.ring.as_fd(), PollFlags::POLLIN);
-                &mut fds[..]
+            let (fds, timeout) = if let Some((uring, _)) = &uring {
+                fds[2] = PollFd::new(uring.as_fd(), PollFlags::POLLIN);
+                (&mut fds[..], uring.submit_retry_timeout())
             } else {
-                &mut fds[..2]
+                (&mut fds[..2], PollTimeout::NONE)
             };
 
-            // Sleep until a FUSE request or a wakeup arrives. Resume waiting if a signal interrupts
-            // poll.
-            match poll(fds, PollTimeout::NONE) {
+            // Wait for fd events or a due io_uring submission retry.
+            match poll(fds, timeout) {
                 Ok(_) => {}
                 Err(Errno::EINTR) => continue,
                 Err(errno) => return Err((SessionError::PollFailed, errno.into())),
@@ -808,12 +806,6 @@ impl<FS: FileSystem> Session<FS> {
             {
                 return Ok(exit);
             }
-            let wake_event = if state.lock().unmount_requested {
-                Some(SessionEvent::UnmountRequested)
-            } else {
-                wake_ready.then_some(SessionEvent::RepliesReady)
-            };
-
             let fuse_events = fds[0].revents().unwrap_or(PollFlags::empty());
             let fuse_event =
                 (!fuse_events.is_empty()).then_some(SessionEvent::FuseReady(fuse_events));
@@ -823,11 +815,20 @@ impl<FS: FileSystem> Session<FS> {
                 .unwrap_or(PollFlags::empty());
             let uring_event = uring
                 .as_mut()
-                .filter(|_| wake_ready || !uring_events.is_empty())
+                .filter(|(uring, _)| {
+                    wake_ready
+                        || !uring_events.is_empty()
+                        || uring.submit_retry_timeout() == PollTimeout::ZERO
+                })
                 .map(|(uring, _)| SessionEvent::UringReady(uring, uring_events));
+            let wake_event = if state.lock().unmount_requested {
+                Some(SessionEvent::UnmountRequested)
+            } else {
+                (wake_ready || uring_event.is_some()).then_some(SessionEvent::RepliesReady)
+            };
 
-            // Multiple descriptors can be ready in the same poll. Handle the wake fd first.
-            for event in [wake_event, fuse_event, uring_event].into_iter().flatten() {
+            // Handle wakeups first and let qid 0 submit its ready replies before reading /dev/fuse.
+            for event in [wake_event, uring_event, fuse_event].into_iter().flatten() {
                 match event {
                     SessionEvent::UnmountRequested => {
                         return Ok(RequestLoopExit::UnmountRequested);
@@ -908,7 +909,6 @@ impl<FS: FileSystem> Session<FS> {
                     }
                     SessionEvent::UringReady(uring, events) => {
                         match uring.handle_events(
-                            fuse_file,
                             self.filesystem.as_ref(),
                             config,
                             self.dirent_name_max,
