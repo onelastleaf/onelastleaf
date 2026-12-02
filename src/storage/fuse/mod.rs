@@ -765,29 +765,45 @@ pub struct InitConfig {
     // 1 μs? 100 μs? Or 1 ms? You need tell kernel this.
     pub time_gran: u32,
 
-    // Maximum number of data bytes in a single write request. Defaults to 4096 bytes (4 KiB).
+    /// Maximum number of data bytes in a single FUSE WRITE request. Defaults to 4 KiB.
+    ///
+    /// When [`Flags::OVER_IO_URING`] is negotiated, the session preallocates eight slots per
+    /// possible CPU, including offline CPUs. Each slot reserves 168 bytes for assembling request
+    /// headers, plus enough space for its request and reply payloads.
+    ///
+    /// `FuseUring::new` sets `payload_len` to the largest of 8192 bytes, `config.max_write`,
+    /// and `page_size * max_pages`, using the selected `config` from INIT. `UringQueue::new`
+    /// allocates `8 * (168 + payload_len)` bytes per queue. Multiply that by the number of
+    /// possible CPUs for the total buffer size.
+    ///
+    /// See [`Self::max_pages`] for how `FuseUring::new` determines `max_pages`. With 4 KiB pages,
+    /// 32 possible CPUs, and the default write and page limits, these buffers occupy 32 MiB +
+    /// 42 KiB even when idle. Slot headers, iovecs, and ring memory are additional.
     pub max_write: u32,
 
-    // A single write request can carry at most the number of bytes corresponding to `max_pages`,
-    // which depends on the operating system. For example, assuming a Linux memory page is 4 KiB,
-    // if `max_pages = 32`, the maximum amount of data in a single request is 32 * 4 KiB = 128 KiB.
-    //
-    // Of course, `max_write` also sets a maximum amount of data, and that limit applies as well;
-    // the effective limit is the minimum of the two.
-    //
-    // This takes effect if and only if `FUSE_MAX_PAGES` is enabled.
-    //
-    // If `FUSE_MAX_PAGES` is not enabled, the limit still exists; the default value is 0, which is
-    // actually set to 32 pages.
-    //
-    // If `FUSE_MAX_PAGES` is enabled and the value is 0, the Linux kernel treats it as 1 page.
-    //
-    // In this Rust implementation, if you set it to a meaningful value `value != 0` but do not
-    // enable `MAX_PAGES` in the flags, the value will be ignored. It will be set to 0.
-    //
-    // If you enable `MAX_PAGES` in the flags and still set the value to `0`, we interpret
-    // that as you wanting to use the kernel's default behavior. We won't stop you; this value will
-    // be passed to the kernel exactly as is.
+    /// A single write request can carry at most the number of bytes corresponding to `max_pages`,
+    /// which depends on the operating system. For example, assuming a Linux memory page is 4 KiB,
+    /// if `max_pages = 32`, the maximum amount of data in a single request is 32 * 4 KiB = 128
+    /// KiB.
+    ///
+    /// [`Self::max_write`] also sets a maximum amount of data. The effective limit is the minimum
+    /// of the two.
+    ///
+    /// The configured `max_pages` takes effect if and only if [`Flags::MAX_PAGES`] is negotiated.
+    ///
+    /// Without `MAX_PAGES`, the limit still exists. Linux uses its default of 32 pages.
+    ///
+    /// If `MAX_PAGES` is negotiated and the value is 0, the Linux kernel treats it as 1 page.
+    ///
+    /// In this Rust implementation, if you set it to a meaningful value `value != 0` but
+    /// `MAX_PAGES` is unavailable, the value will be ignored. It will be set to 0.
+    ///
+    /// This field defaults to 0. If you negotiate `MAX_PAGES` and leave it at 0, that value is
+    /// passed to the kernel exactly as is.
+    ///
+    /// If you enable io_uring, `FuseUring::new` sets its local `max_pages` to
+    /// `config.max_pages.max(1)` when `MAX_PAGES` is negotiated, and to
+    /// `FUSE_DEFAULT_MAX_PAGES` (32) otherwise. See [`Self::max_write`] for the formula.
     pub max_pages: u16,
 
     // The maximum number of background requests that can be in progress at once.
