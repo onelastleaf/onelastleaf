@@ -23,7 +23,12 @@ use std::{
     os::fd::AsFd,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::PathBuf,
-    sync::{Arc, mpsc, nonpoison::Mutex},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+        nonpoison::Mutex,
+    },
     thread::{self, JoinHandle},
 };
 
@@ -343,7 +348,7 @@ impl<FS: FileSystem> Session<FS> {
         struct UringWorker {
             qid: u16,
             thread: JoinHandle<io::Result<()>>,
-            stop_fd: Arc<EventFd>,
+            wake_fd: Arc<EventFd>,
         }
 
         let filesystem_name = match catch_unwind(AssertUnwindSafe(|| self.filesystem.get_name())) {
@@ -432,6 +437,8 @@ impl<FS: FileSystem> Session<FS> {
 
         let init_unique = request.header.unique;
         let mounted = Arc::new(mounted);
+        let fuse_file = Arc::new(fuse_file);
+        let stop_requested = Arc::new(AtomicBool::new(false));
         let mut uring_workers = Vec::new();
 
         // After successful initialization, complete negotiation and process requests.
@@ -487,13 +494,14 @@ impl<FS: FileSystem> Session<FS> {
                 }
                 let setup_failed =
                     |error| Self::uring_failure(UringError::SetupQueue { qid, error });
-                let worker_fuse_file = fuse_file.try_clone().map_err(setup_failed)?;
-                let stop_fd = Arc::new(
+                let wake_fd = Arc::new(
                     EventFd::from_flags(EfdFlags::EFD_CLOEXEC | EfdFlags::EFD_NONBLOCK)
                         .map_err(|errno| setup_failed(errno.into()))?,
                 );
-                let worker_stop_fd = Arc::clone(&stop_fd);
-                let wake_fd = Arc::clone(&session_wake_fd);
+                let worker_fuse_file = Arc::clone(&fuse_file);
+                let worker_wake_fd = Arc::clone(&wake_fd);
+                let session_wake_fd = Arc::clone(&session_wake_fd);
+                let stop_requested = Arc::clone(&stop_requested);
                 let worker_exit_sender = worker_exit_sender.clone();
                 let filesystem = Arc::clone(&self.filesystem);
                 let thread = thread::Builder::new()
@@ -501,6 +509,9 @@ impl<FS: FileSystem> Session<FS> {
                     .spawn(move || {
                         let mut uring = None;
                         let result = catch_unwind(AssertUnwindSafe(|| {
+                            if stop_requested.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
                             Self::set_uring_affinity(qid)?;
                             let setup_error = |error| UringError::SetupQueue { qid, error };
                             let uring = uring.insert(
@@ -513,7 +524,8 @@ impl<FS: FileSystem> Session<FS> {
                                     filesystem.as_ref(),
                                     selected_config,
                                     dirent_name_max,
-                                    &worker_stop_fd,
+                                    &worker_wake_fd,
+                                    &stop_requested,
                                 )
                                 .map_err(|error| UringError::RunQueue { qid, error })
                         }));
@@ -528,7 +540,7 @@ impl<FS: FileSystem> Session<FS> {
                             result => (RequestLoopExit::UringWorkerExited(qid), result),
                         };
                         if worker_exit_sender.send(exit).is_ok() {
-                            let _ = Self::wake_via_eventfd(&wake_fd);
+                            let _ = Self::wake_via_eventfd(&session_wake_fd);
                         }
                         match result {
                             Ok(result) => result.map_err(io::Error::from),
@@ -539,7 +551,7 @@ impl<FS: FileSystem> Session<FS> {
                 uring_workers.push(UringWorker {
                     qid,
                     thread,
-                    stop_fd,
+                    wake_fd,
                 });
             }
 
@@ -573,8 +585,9 @@ impl<FS: FileSystem> Session<FS> {
             _ => None,
         };
         let mut stop_error = None;
+        stop_requested.store(true, Ordering::Release);
         for worker in &uring_workers {
-            if let Err(error) = Self::wake_via_eventfd(&worker.stop_fd) {
+            if let Err(error) = Self::wake_via_eventfd(&worker.wake_fd) {
                 stop_error.get_or_insert(UringError::StopWorker {
                     qid: worker.qid,
                     error,
@@ -598,6 +611,8 @@ impl<FS: FileSystem> Session<FS> {
             }
         }
 
+        let fuse_file = Arc::into_inner(fuse_file)
+            .expect("joined FUSE workers must release their device references");
         let run_result = run_result.map(|result| {
             result.and_then(|exit| {
                 let error = worker_error.or_else(|| stop_error.map(io::Error::from));

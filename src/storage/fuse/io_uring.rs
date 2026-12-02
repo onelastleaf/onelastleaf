@@ -13,7 +13,7 @@ use nix::{
     fcntl::OFlag,
     libc,
     poll::{PollFd, PollFlags, PollTimeout, poll},
-    sys::eventfd::{EfdFlags, EventFd},
+    sys::eventfd::EventFd,
     unistd::{pipe2, read},
 };
 use std::{
@@ -24,7 +24,11 @@ use std::{
     mem::{ManuallyDrop, MaybeUninit, size_of},
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
     ptr, slice,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Instant,
 };
 
@@ -337,20 +341,17 @@ impl FuseUring {
         self.submit()
     }
 
-    // Return successfully after the worker's stop fd becomes readable.
+    // Return successfully once the session requests the worker to stop.
     pub(super) fn run(
         &mut self,
         filesystem: &impl FileSystem,
         config: InitConfig,
         dirent_name_max: usize,
-        stop_fd: &EventFd,
+        wake_fd: &Arc<EventFd>,
+        stop_requested: &AtomicBool,
     ) -> io::Result<()> {
-        let wake_fd = Arc::new(EventFd::from_flags(
-            EfdFlags::EFD_CLOEXEC | EfdFlags::EFD_NONBLOCK,
-        )?);
-        loop {
+        while !stop_requested.load(Ordering::Acquire) {
             let mut fds = [
-                PollFd::new(stop_fd.as_fd(), PollFlags::POLLIN),
                 PollFd::new(wake_fd.as_fd(), PollFlags::POLLIN),
                 PollFd::new(self.as_fd(), PollFlags::POLLIN),
             ];
@@ -360,13 +361,7 @@ impl FuseUring {
                 Err(error) => return Err(error.into()),
             }
 
-            let stop_events = fds[0].revents().unwrap_or(PollFlags::empty());
-            Self::check_poll_events(stop_events)?;
-            if stop_events.contains(PollFlags::POLLIN) {
-                return Ok(());
-            }
-
-            let wake_events = fds[1].revents().unwrap_or(PollFlags::empty());
+            let wake_events = fds[0].revents().unwrap_or(PollFlags::empty());
             Self::check_poll_events(wake_events)?;
             if wake_events.contains(PollFlags::POLLIN) {
                 match wake_fd.read() {
@@ -375,10 +370,15 @@ impl FuseUring {
                 }
             }
 
-            let ring_events = fds[2].revents().unwrap_or(PollFlags::empty());
+            // Check after draining the eventfd, which can contain both kinds of wakeup.
+            if stop_requested.load(Ordering::Acquire) {
+                return Ok(());
+            }
 
-            self.handle_events(filesystem, config, dirent_name_max, &wake_fd, ring_events)?;
+            let ring_events = fds[1].revents().unwrap_or(PollFlags::empty());
+            self.handle_events(filesystem, config, dirent_name_max, wake_fd, ring_events)?;
         }
+        Ok(())
     }
 
     pub(super) fn submit_retry_timeout(&self) -> PollTimeout {
