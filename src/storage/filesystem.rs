@@ -7,6 +7,7 @@ pub struct FileSystem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Inode {
     pub size: u64,
+    pub kind: Kind,
     pub mode: u16,
 
     pub uid: u32,
@@ -20,4 +21,10 @@ pub struct Inode {
     pub atime_nsec: u32,
     pub mtime_nsec: u32,
     pub ctime_nsec: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Text,
+    Binary,
 }
