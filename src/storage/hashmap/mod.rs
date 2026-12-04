@@ -7,15 +7,23 @@ use xxhash_rust::xxh3::xxh3_64_with_seed;
 const EMPTY_FINGERPRINT: u8 = 0x80;
 const BFS_PROBE_BUDGET: usize = 256;
 
-/// K is the generic type used by callers for lookups.
+/// K is the key type. It must implement `Eq`, and equal keys must encode to
+/// identical bytes through `ToBytes`.
 /// V is the value type that callers of this HashMap store and retrieve.
 /// B is the number of slots in each bucket. It should be the power of 2. For SIMD optimization,
 /// it can only be one of 8, 16, 32, and 64.
 /// S is the number of subtables in the HashMap. It should be the power of 2.
 /// H is the number of candidates hash positions per key.
-// TODO: PartialEq has some problem about NaN
+///
+/// Primitive floats lack `Eq` because NaN is unequal to itself.
+///
+/// ```compile_fail,E0277
+/// use onelastleaf::storage::hashmap::HashMap;
+///
+/// let _ = HashMap::<f64, ()>::new(8);
+/// ```
 pub struct HashMap<
-    K: ToBytes + PartialEq + Copy,
+    K: ToBytes + Eq + Copy,
     V,
     const B: usize = 8,
     const S: usize = 256,
@@ -189,7 +197,7 @@ impl<K: PartialEq, V, const B: usize> Subtable<K, V, B> {
     }
 }
 
-impl<K: ToBytes + PartialEq + Copy, V, const B: usize, const S: usize, const H: usize>
+impl<K: ToBytes + Eq + Copy, V, const B: usize, const S: usize, const H: usize>
     HashMap<K, V, B, S, H>
 {
     pub fn new(buckets_per_subtable: usize) -> Self {
@@ -657,7 +665,7 @@ mod tests {
         });
     }
 
-    fn assert_key_round_trips<Key: ToBytes + PartialEq + Copy + std::fmt::Debug>(keys: &[Key]) {
+    fn assert_key_round_trips<Key: ToBytes + Eq + Copy + std::fmt::Debug>(keys: &[Key]) {
         let mut map = HashMap::<Key, usize, 8, 4, 3>::new(8);
         map.seeds = [11, 29, 47];
 
@@ -1233,33 +1241,6 @@ mod tests {
         assert_key_round_trips(&[i64::MIN, -1, 0, 1, i64::MAX]);
         assert_key_round_trips(&[i128::MIN, -1, 0, 1, i128::MAX]);
         assert_key_round_trips(&[isize::MIN, -1, 0, 1, isize::MAX]);
-    }
-
-    #[test]
-    fn test_insert_and_lookup_finite_float_keys() {
-        assert_key_round_trips(&[-2.5_f32, 1.5, f32::MIN_POSITIVE, f32::MAX]);
-        assert_key_round_trips(&[-2.5_f64, 1.5, f64::MIN_POSITIVE, f64::MAX]);
-    }
-
-    #[test]
-    fn test_insert_and_lookup_signed_zero_keys() {
-        fn assert_interchangeable<Key: ToBytes + PartialEq + Copy + std::fmt::Debug>(
-            positive_zero: Key,
-            negative_zero: Key,
-        ) {
-            let mut map = HashMap::<Key, u8, 8, 4, 3>::new(8);
-            map.seeds = [11, 29, 47];
-
-            assert_eq!(map.insert(negative_zero, 1), Ok(()));
-            assert_eq!(map.lookup(&positive_zero), Some(&1));
-            assert_eq!(map.remove(&positive_zero), Some(1));
-
-            assert_eq!(map.insert(positive_zero, 2), Ok(()));
-            assert_eq!(map.lookup(&negative_zero), Some(&2));
-        }
-
-        assert_interchangeable(0.0_f32, -0.0_f32);
-        assert_interchangeable(0.0_f64, -0.0_f64);
     }
 
     #[test]
