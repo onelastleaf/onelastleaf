@@ -4,6 +4,7 @@ pub struct FileSystem {
     pub inode_table: HashMap<u64, Inode>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Inode {
     pub size: u64,
     pub mode: u16,
