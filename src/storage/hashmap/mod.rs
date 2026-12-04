@@ -1,6 +1,6 @@
-pub mod tobytes;
+pub mod to_bytes;
 
-use self::tobytes::ToBytes;
+use self::to_bytes::ToBytes;
 use std::simd::{Simd, cmp::SimdPartialEq};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
