@@ -18,6 +18,30 @@ impl_to_bytes!(
     u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64
 );
 
+impl ToBytes for bool {
+    fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        f(&[u8::from(*self)])
+    }
+}
+
+impl ToBytes for char {
+    fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        (*self as u32).with_bytes(f)
+    }
+}
+
+impl ToBytes for [u8] {
+    fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        f(self)
+    }
+}
+
+impl<const N: usize> ToBytes for [u8; N] {
+    fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        self.as_slice().with_bytes(f)
+    }
+}
+
 // String implementation
 impl ToBytes for str {
     fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
