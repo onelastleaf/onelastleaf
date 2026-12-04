@@ -4,7 +4,7 @@ pub trait ToBytes {
     fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R;
 }
 
-macro_rules! impl_to_bytes { // integers and floats implementation
+macro_rules! impl_to_bytes {
     ($($t:ty),*) => {
         $(
             impl ToBytes for $t {
@@ -17,8 +17,22 @@ macro_rules! impl_to_bytes { // integers and floats implementation
 }
 
 impl_to_bytes!(
-    u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64
+    u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize
 );
+
+impl ToBytes for f32 {
+    fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        let value = if *self == 0.0 { 0.0 } else { *self };
+        f(&value.to_le_bytes())
+    }
+}
+
+impl ToBytes for f64 {
+    fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        let value = if *self == 0.0 { 0.0 } else { *self };
+        f(&value.to_le_bytes())
+    }
+}
 
 macro_rules! impl_nonzero_to_bytes {
     ($($t:ty),*) => {
@@ -32,7 +46,9 @@ macro_rules! impl_nonzero_to_bytes {
     };
 }
 
-impl_nonzero_to_bytes!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
+impl_nonzero_to_bytes!(
+    u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize
+);
 
 impl ToBytes for bool {
     fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {

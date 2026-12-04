@@ -13,7 +13,7 @@ const BFS_PROBE_BUDGET: usize = 256;
 /// it can only be one of 8, 16, 32, and 64.
 /// S is the number of subtables in the HashMap. It should be the power of 2.
 /// H is the number of candidates hash positions per key.
-// TODO: PartialEq has some problem about +0.0, -0.0 and NaN
+// TODO: PartialEq has some problem about NaN
 pub struct HashMap<
     K: ToBytes + PartialEq + Copy,
     V,
@@ -877,6 +877,8 @@ mod tests {
 
     #[test]
     fn test_to_bytes_f32() {
+        assert_encoding(&0.0_f32, &[0; 4]);
+        assert_encoding(&-0.0_f32, &[0; 4]);
         assert_encoding(&1.5_f32, &[0, 0, 0xc0, 0x3f]);
         assert_encoding(&-2.5_f32, &[0, 0, 0x20, 0xc0]);
         assert_encoding(&f32::MIN_POSITIVE, &[0, 0, 0x80, 0]);
@@ -885,6 +887,8 @@ mod tests {
 
     #[test]
     fn test_to_bytes_f64() {
+        assert_encoding(&0.0_f64, &[0; 8]);
+        assert_encoding(&-0.0_f64, &[0; 8]);
         assert_encoding(&1.5_f64, &[0, 0, 0, 0, 0, 0, 0xf8, 0x3f]);
         assert_encoding(&-2.5_f64, &[0, 0, 0, 0, 0, 0, 0x04, 0xc0]);
         assert_encoding(&f64::MIN_POSITIVE, &[0, 0, 0, 0, 0, 0, 0x10, 0]);
@@ -1235,6 +1239,27 @@ mod tests {
     fn test_insert_and_lookup_finite_float_keys() {
         assert_key_round_trips(&[-2.5_f32, 1.5, f32::MIN_POSITIVE, f32::MAX]);
         assert_key_round_trips(&[-2.5_f64, 1.5, f64::MIN_POSITIVE, f64::MAX]);
+    }
+
+    #[test]
+    fn test_insert_and_lookup_signed_zero_keys() {
+        fn assert_interchangeable<Key: ToBytes + PartialEq + Copy + std::fmt::Debug>(
+            positive_zero: Key,
+            negative_zero: Key,
+        ) {
+            let mut map = HashMap::<Key, u8, 8, 4, 3>::new(8);
+            map.seeds = [11, 29, 47];
+
+            assert_eq!(map.insert(negative_zero, 1), Ok(()));
+            assert_eq!(map.lookup(&positive_zero), Some(&1));
+            assert_eq!(map.remove(&positive_zero), Some(1));
+
+            assert_eq!(map.insert(positive_zero, 2), Ok(()));
+            assert_eq!(map.lookup(&negative_zero), Some(&2));
+        }
+
+        assert_interchangeable(0.0_f32, -0.0_f32);
+        assert_interchangeable(0.0_f64, -0.0_f64);
     }
 
     #[test]
