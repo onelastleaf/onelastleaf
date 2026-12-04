@@ -1,3 +1,5 @@
+use std::num::NonZero;
+
 pub trait ToBytes {
     fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R;
 }
@@ -17,6 +19,20 @@ macro_rules! impl_to_bytes { // integers and floats implementation
 impl_to_bytes!(
     u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64
 );
+
+macro_rules! impl_nonzero_to_bytes {
+    ($($t:ty),*) => {
+        $(
+            impl ToBytes for NonZero<$t> {
+                fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+                    self.get().with_bytes(f)
+                }
+            }
+        )*
+    };
+}
+
+impl_nonzero_to_bytes!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
 
 impl ToBytes for bool {
     fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
