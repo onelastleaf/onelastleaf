@@ -1,3 +1,4 @@
+use super::fuse;
 use super::hashmap::HashMap;
 
 pub struct FileSystem {
@@ -27,4 +28,24 @@ pub struct Inode {
 pub enum Kind {
     Text,
     Binary,
+}
+
+impl fuse::FileSystem for FileSystem {
+    fn lookup(
+        &self,
+        header: fuse::request::Header,
+        payload: fuse::request::LookupPayload<'_>,
+        reply: fuse::reply::Reply<{ fuse::LOOKUP }>,
+    ) {
+        todo!()
+    }
+
+    fn getattr(
+        &self,
+        header: fuse::request::Header,
+        payload: fuse::request::GetattrPayload,
+        reply: fuse::reply::Reply<{ fuse::GETATTR }>,
+    ) {
+        todo!()
+    }
 }
